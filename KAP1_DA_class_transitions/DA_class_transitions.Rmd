@@ -1,0 +1,1093 @@
+---
+title: "DA_class_transitions: single-cell accessibility states and WT→KO transitions of ML differentially accessible peaks"
+author: "Michael Milevskiy, WEHI, CBSC"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    toc_float: true
+    number_sections: false
+    code_folding: show
+params:
+  data_dir:    "data"                         # % cells open tables + DA_clusters/ BED files
+  out_dir:     "results"                      # everything written by this workbook goes here
+  repeats_bed: "data/Repeats_mm10_sorted.bed" # RepeatMasker mm10 (download, see README): chr, start, end, strand, class, family
+  links_wt:    "data/links/WT_links.bed"      # Signac LinkPeaks output (WT), must contain a 'peak' column
+  links_ko:    "data/links/KO_links.bed"      # Signac LinkPeaks output (KO)
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE, message = FALSE, warning = FALSE,
+  fig.width = 8, fig.height = 6, dpi = 150
+)
+```
+
+# Overview
+
+This workbook takes the adult mature luminal (ML) differentially accessible (DA) ATAC peaks from the
+Kap1 WT vs KO 10x Multiome experiment (k-means clusters **DA-1 to DA-7**; DA-1–4 KO-up, DA-5–7 WT-up)
+and asks *how* accessibility changes at the single-cell level, rather than only whether it changes on average.
+
+For every DA peak we use the percentage of cells in which the peak is open (`percentCellsExpr`, from the
+pseudobulked Multiome ATAC) in Basal, luminal progenitor (LP) and ML cells, separately for WT and KO. The analysis then:
+
+| Section | What it does |
+|---|---|
+| **1. Inputs and DA cluster assignment** | Reads the WT/KO % cells-open tables and assigns each peak to a DA cluster by overlap with the cluster BEDs |
+| **2. Peak size by DA cluster** | Describes peak width distributions per DA cluster |
+| **3. % of cells open per cell type** | Explores the distribution of % cells open, which motivates the thresholds in Section 4 |
+| **4. Clonality states** | Bins each peak × cell type × genotype into five states: closed, rare, intermediate, clonal, ubiquitous |
+| **5. Transition classes** | Rule-based classification of each peak's WT→KO behaviour in ML relative to Basal/LP (Acquired, Co-opted, Amplified, Stable, Reduced, Extinction) |
+| **6. ML clonality transitions** | Sankey plots of WT ML → KO ML clonality state, overall and per DA cluster |
+| **7. Peak size and GC content** | Sequence features by transition class, clonality state and DA cluster |
+| **8. Repeat overlap** | Base-pair overlap with RepeatMasker families, with enrichment over genome and over all ATAC peaks |
+| **9. Peak–gene links** | Number of Signac peak–gene links per DA cluster and transition class |
+| **10. Exports** | Annotated tables, peak lists, BED files and Prism-ready tables |
+
+**Inputs expected in `params$data_dir`** (paths can be changed in the YAML header):
+
+- `MM_ATAC_nCellsExpr_WT.csv`, `MM_ATAC_nCellsExpr_KO.csv` — one row per ATAC peak (`peak` = `chr-start-end`),
+  with `Basal_percentCellsExpr`, `LP_percentCellsExpr`, `ML_percentCellsExpr` (0–100).
+- `DA_clusters/DA-1.bed` … `DA-7.bed` — the seven ML DA cluster BED files.
+- `links/WT_links.bed`, `links/KO_links.bed` — Signac peak–gene links per genotype.
+- `Repeats_mm10_sorted.bed` — RepeatMasker mm10 annotation (not in the repository; see README for download).
+
+Genome build is **mm10** throughout. Knit from the repository root so the relative paths resolve.
+
+---
+
+# 0. Setup
+
+## 0.1 Packages
+
+```{r packages}
+# CRAN:          install.packages(c("data.table", "ggplot2", "ggalluvial", "ggExtra"))
+# Bioconductor:  BiocManager::install(c("GenomicRanges", "IRanges", "Biostrings",
+#                                       "BSgenome.Mmusculus.UCSC.mm10"))
+library(data.table)
+library(ggplot2)
+library(ggalluvial)
+library(ggExtra)
+library(GenomicRanges)
+library(IRanges)
+library(Biostrings)
+library(BSgenome.Mmusculus.UCSC.mm10)
+
+## If 'conflicted' is active (e.g. loaded from .Rprofile), resolve the masks this workbook relies on
+if ("conflicted" %in% loadedNamespaces()) {
+  conflicted::conflicts_prefer(
+    base::setequal, base::intersect, base::setdiff, base::union,
+    GenomicRanges::reduce,
+    .quiet = TRUE
+  )
+}
+```
+
+## 0.2 Output folders
+
+```{r output-dirs}
+out <- list(
+  tables      = file.path(params$out_dir, "tables"),
+  prism       = file.path(params$out_dir, "prism"),
+  peak_lists  = file.path(params$out_dir, "peak_lists"),
+  bed_DA      = file.path(params$out_dir, "bed", "DA_cluster"),
+  bed_class   = file.path(params$out_dir, "bed", "transition_class"),
+  bed_WT_ML   = file.path(params$out_dir, "bed", "clonality_WT_ML"),
+  bed_KO_ML   = file.path(params$out_dir, "bed", "clonality_KO_ML")
+)
+invisible(lapply(out, dir.create, recursive = TRUE, showWarnings = FALSE))
+```
+
+## 0.3 Analysis constants
+
+All thresholds, labels and colours are defined once here and used everywhere below.
+
+```{r constants}
+## --- DA clusters: labels used in all tables, plots and file names ---
+da_levels    <- paste0("DA-", 1:7)
+da_bed_files <- setNames(file.path("DA_clusters", paste0(da_levels, ".bed")), da_levels)
+
+acc_files <- c(
+  WT = "MM_ATAC_nCellsExpr_WT.csv",
+  KO = "MM_ATAC_nCellsExpr_KO.csv"
+)
+
+celltypes <- c("Basal", "LP", "ML")
+geno_levels <- c("WT", "KO")
+
+## --- Clonality states (Section 4): % of cells with the peak open ---
+## Intervals are left-closed: [0,1), [1,5), [5,10), [10,50), [50,100]
+clon_breaks <- c(-Inf, 1, 5, 10, 50, Inf)
+clon_levels <- c("closed", "rare", "intermediate", "clonal", "ubiquitous")
+clon_labels <- c(closed = "Closed (<1%)", rare = "Rare (1–5%)",
+                 intermediate = "Intermediate (5–10%)", clonal = "Clonal (10–50%)",
+                 ubiquitous = "Ubiquitous (>50%)")
+
+## --- Transition rules (Section 5) ---
+CLOSED_MAX  <- 1    # WT ML state counted as "closed-ish" for Acquired: 0 = closed only, 1 = closed or rare
+ML_PCT_DROP <- -5   # KO − WT ML % cells open at or below this counts as Reduced, even without a state change
+
+## Internal class codes (used in code and file names) -> labels used in the paper
+class_display <- c(
+  de_novo     = "Acquired (de novo)",
+  hijacking   = "Co-opted",
+  other       = "Amplified",
+  shared      = "Stable/static",
+  ML_reducing = "Reduced",
+  extinction  = "Extinction"
+)
+class_levels <- names(class_display)
+
+## --- Colours ---
+da_cols   <- setNames(c("#B7322F", "#FDAC1C", "#77AA7E", "#000080", "#6870DB", "#DF8C90", "#7F166D"),
+                      da_levels)
+geno_cols <- c(WT = "#303577", KO = "#BA094D")
+cell_cols <- c(Basal = "#FB8825", LP = "#288E6B", ML = "#303577")
+clon_cols <- c(closed = "#260054", rare = "#A82067", intermediate = "#F2654D",
+               clonal = "#F8C47F", ubiquitous = "#FCFFB3")
+class_cols <- c(
+  "Acquired (de novo)" = "#BA094D",
+  "Co-opted"           = "#288E6B",
+  "Amplified"          = "#F5A3A0",
+  "Stable/static"      = "#CCCCCC",
+  "Reduced"            = "#6A7CC2",
+  "Extinction"         = "#1F244F"
+)
+
+## Standard mm10 chromosomes (used to size the genome background in Section 8)
+std_chroms <- paste0("chr", c(1:19, "X", "Y"))
+```
+
+## 0.4 Helper functions
+
+```{r helpers}
+## Parse "chr-start-end" peak IDs. Peak IDs are treated as 1-based, fully closed intervals
+## (GRanges convention); width = end - start + 1.
+parse_peaks <- function(peak) {
+  p <- tstrsplit(peak, "-", fixed = TRUE)
+  data.table(chr = p[[1]], start = as.integer(p[[2]]), end = as.integer(p[[3]]))
+}
+peaks_to_gr <- function(peak) {
+  p <- parse_peaks(peak)
+  GRanges(p$chr, IRanges(p$start, p$end))
+}
+
+## Write a BED (0-based, half-open) from peak IDs
+write_peak_bed <- function(peak, file) {
+  if (length(peak) == 0) return(invisible(NULL))
+  p <- parse_peaks(peak)
+  fwrite(p[, .(chr, start - 1L, end)], file, sep = "\t", col.names = FALSE)
+}
+
+## Shared plot theme
+theme_paper <- function(base_size = 12) {
+  theme_classic(base_size = base_size) +
+    theme(plot.title = element_text(face = "bold"),
+          strip.text = element_text(face = "bold"),
+          strip.background = element_blank())
+}
+
+## Violin + white boxplot, used for size / GC / delta plots
+plot_violin <- function(dt, x, y, cols, title, ylab, xlab = NULL, angle = 30) {
+  ggplot(dt, aes(x = .data[[x]], y = .data[[y]], fill = .data[[x]])) +
+    geom_violin(scale = "width", trim = TRUE, colour = "black", linewidth = 0.25, alpha = 0.9) +
+    geom_boxplot(width = 0.12, outlier.shape = NA, linewidth = 0.25, fill = "white") +
+    scale_fill_manual(values = cols, guide = "none") +
+    labs(title = title, x = xlab, y = ylab) +
+    theme_paper(13) +
+    theme(axis.text.x = element_text(angle = angle, hjust = if (angle > 0) 1 else 0.5))
+}
+```
+
+---
+
+# 1. Inputs and DA cluster assignment
+
+## 1.1 Read the per-genotype accessibility tables
+
+The WT and KO tables share the same peak set (the Multiome peak universe); only the `percentCellsExpr`
+values differ. This is checked explicitly.
+
+```{r read-accessibility}
+acc <- lapply(acc_files, function(f) fread(file.path(params$data_dir, f)))
+
+stopifnot(
+  setequal(acc$WT$peak, acc$KO$peak),
+  !anyDuplicated(acc$WT$peak)
+)
+
+pct_cols <- paste0(celltypes, "_percentCellsExpr")
+for (g in geno_levels) acc[[g]][, (pct_cols) := lapply(.SD, as.numeric), .SDcols = pct_cols]
+
+## percentCellsExpr must be on a 0–100 scale (not 0–1)
+pct_max <- max(sapply(acc, function(d) max(d[, ..pct_cols], na.rm = TRUE)))
+stopifnot(pct_max > 1, pct_max <= 100)
+
+cat("Peaks in the ATAC universe:", nrow(acc$WT), "\n")
+```
+
+## 1.2 Read the DA cluster BED files
+
+```{r read-DA-beds}
+da_beds <- rbindlist(lapply(da_levels, function(da) {
+  d <- fread(file.path(params$data_dir, da_bed_files[[da]]), header = FALSE, select = 1:3,
+             col.names = c("chr", "start", "end"))
+  d[, DA_cluster := da]
+}))
+da_beds[, .N, by = DA_cluster]
+```
+
+## 1.3 Coordinate convention check
+
+BED files are 0-based half-open, whereas the peak IDs are parsed as 1-based closed intervals. Because
+peak calling and post-processing can introduce small boundary differences, peaks are assigned by
+**overlap** (≥1 bp, equivalent to `bedtools intersect`) rather than exact coordinate matching. As a check,
+we count matches with the BED starts taken as-is or shifted by +1 and use whichever recovers more peaks
+(the two should be near-identical; a large difference would indicate a mismatch in builds or conventions).
+
+```{r coord-check}
+make_da_gr <- function(shift) {
+  GRanges(da_beds$chr, IRanges(da_beds$start + shift, da_beds$end), DA_cluster = da_beds$DA_cluster)
+}
+peaks_gr <- peaks_to_gr(acc$WT$peak)
+
+n_hit <- sapply(c(no_shift = 0L, start_plus1 = 1L),
+                function(s) sum(overlapsAny(peaks_gr, make_da_gr(s))))
+n_hit
+
+bed_convention <- if (n_hit[["start_plus1"]] >= n_hit[["no_shift"]]) "start_plus1" else "no_shift"
+da_gr <- make_da_gr(if (bed_convention == "start_plus1") 1L else 0L)
+cat("Using BED convention:", bed_convention, "\n")
+cat("DA BED intervals:", length(da_gr), "| peaks overlapping a DA interval:", max(n_hit), "\n")
+```
+
+## 1.4 Assign each peak to one DA cluster
+
+Where a peak overlaps intervals from more than one cluster, it takes the cluster with the largest
+base-pair overlap (ties: first in DA-1…DA-7 order).
+
+```{r assign-DA}
+hits <- findOverlaps(peaks_gr, da_gr)
+hit_dt <- data.table(
+  row        = queryHits(hits),
+  DA_cluster = mcols(da_gr)$DA_cluster[subjectHits(hits)],
+  ov_bp      = width(pintersect(peaks_gr[queryHits(hits)], da_gr[subjectHits(hits)]))
+)
+setorder(hit_dt, row, -ov_bp, DA_cluster)
+best <- hit_dt[, .SD[1], by = row]
+
+peak_DA <- data.table(peak = acc$WT$peak, DA_cluster = NA_character_)
+peak_DA[best$row, DA_cluster := best$DA_cluster]
+peak_DA[, DA_cluster := factor(DA_cluster, levels = da_levels)]
+
+## Attach to both genotype tables
+for (g in geno_levels) acc[[g]] <- merge(acc[[g]], peak_DA, by = "peak", sort = FALSE)
+
+peak_DA[, .N, by = DA_cluster][order(DA_cluster)]
+```
+
+---
+
+# 2. Peak size by DA cluster
+
+Peak width does not depend on genotype, so it is computed once per DA peak. Widths are shown on a
+log<sub>2</sub> scale because they span more than an order of magnitude.
+
+```{r peak-size-DA}
+da_peaks <- peak_DA[!is.na(DA_cluster)]
+da_peaks[, peak_bp := width(peaks_to_gr(peak))]
+da_peaks[, log2_bp := log2(peak_bp)]
+```
+
+## 2.1 Distributions
+
+```{r peak-size-DA-plots, fig.height=5}
+p_hist <- ggplot(da_peaks, aes(log2_bp, fill = DA_cluster)) +
+  geom_histogram(bins = 60, colour = "black", linewidth = 0.15, alpha = 0.6, position = "identity") +
+  scale_fill_manual(values = da_cols, name = "DA cluster") +
+  labs(title = "DA peak sizes (overlaid)", x = expression(log[2]~"peak length (bp)"), y = "Peaks") +
+  theme_paper(13)
+print(p_hist)
+
+ggplot(da_peaks, aes(log2_bp, fill = DA_cluster)) +
+  geom_histogram(bins = 40, colour = "black", linewidth = 0.15) +
+  scale_fill_manual(values = da_cols, guide = "none") +
+  facet_wrap(~ DA_cluster, ncol = 2, scales = "free_y") +
+  labs(title = "DA peak sizes by cluster", x = expression(log[2]~"peak length (bp)"), y = "Peaks") +
+  theme_paper(13)
+
+plot_violin(da_peaks, "DA_cluster", "log2_bp", da_cols,
+            "DA peak sizes by cluster", expression(log[2]~"peak length (bp)"), "DA cluster", angle = 0)
+
+## Histogram bin counts (source data for Prism): 60 equal-width bins in log2 space, one column per cluster
+brks <- seq(min(da_peaks$log2_bp), max(da_peaks$log2_bp), length.out = 61)
+hist_bins <- da_peaks[, .(count = as.vector(table(cut(log2_bp, brks, include.lowest = TRUE)))),
+                      by = DA_cluster][, bin_mid_log2 := (head(brks, -1) + tail(brks, -1)) / 2, by = DA_cluster]
+fwrite(dcast(hist_bins, bin_mid_log2 ~ DA_cluster, value.var = "count"),
+       file.path(out$prism, "DA_peak_length_histogram.csv"))
+```
+
+## 2.2 Summary statistics
+
+Tukey whiskers are Q1 − 1.5×IQR and Q3 + 1.5×IQR, clipped to the observed range.
+
+```{r peak-size-DA-stats}
+da_size_stats <- da_peaks[, {
+  q <- quantile(peak_bp, c(0, 0.25, 0.5, 0.75, 1))
+  iqr <- q[[4]] - q[[2]]
+  .(n_peaks = .N, mean_bp = mean(peak_bp), sd_bp = sd(peak_bp),
+    min_bp = q[[1]], Q1_bp = q[[2]], median_bp = q[[3]], Q3_bp = q[[4]], max_bp = q[[5]],
+    IQR_bp = iqr,
+    lower_whisker = max(q[[2]] - 1.5 * iqr, q[[1]]),
+    upper_whisker = min(q[[4]] + 1.5 * iqr, q[[5]]))
+}, by = DA_cluster][order(DA_cluster)]
+
+da_size_stats
+fwrite(da_size_stats, file.path(out$tables, "DA_peak_size_stats.csv"))
+```
+
+---
+
+# 3. Percentage of cells with each DA peak open
+
+For each DA peak we look at the distribution of % cells open in Basal, LP and ML cells for WT and KO.
+A strong pile-up of peaks at or near 0% in several DA clusters motivates treating "closed" as a distinct
+state (Section 4).
+
+## 3.1 Long-format table (peak × genotype × cell type)
+
+This table is built once and reused in Sections 3–5.
+
+```{r acc-long}
+acc_long <- rbindlist(lapply(geno_levels, function(g) {
+  d <- acc[[g]][!is.na(DA_cluster), c("peak", "DA_cluster", pct_cols), with = FALSE]
+  d <- melt(d, id.vars = c("peak", "DA_cluster"), measure.vars = pct_cols,
+            variable.name = "celltype", value.name = "percent")
+  d[, genotype := g]
+}))
+acc_long[, celltype := factor(sub("_percentCellsExpr$", "", celltype), levels = celltypes)]
+acc_long[, genotype := factor(genotype, levels = geno_levels)]
+
+cat("NA % values dropped:", acc_long[is.na(percent), .N], "\n")
+acc_long <- acc_long[!is.na(percent)]
+```
+
+## 3.2 Distributions: full range and low-percentage zooms
+
+WT and KO are stacked in each panel (rows = DA cluster, columns = cell type). The 0–25% and 0–5%
+zooms show where the closed/rare boundaries sit.
+
+```{r pct-open-hist, fig.width=10, fig.height=12}
+plot_pct_grid <- function(dat, xmax, bins, step) {
+  ggplot(dat[percent <= xmax], aes(percent, fill = genotype)) +
+    geom_histogram(bins = bins, position = "stack", colour = "black", linewidth = 0.12) +
+    facet_grid(rows = vars(DA_cluster), cols = vars(celltype), scales = "free_y") +
+    scale_fill_manual(values = geno_cols, name = "Genotype") +
+    scale_x_continuous(limits = c(0, xmax), breaks = seq(0, xmax, step)) +
+    labs(title = sprintf("%% cells open (0–%g%%), WT + KO stacked", xmax),
+         x = "% cells open (percentCellsExpr)", y = "Peaks") +
+    theme_paper()
+}
+
+plot_pct_grid(acc_long, 100, bins = 50,  step = 20)
+plot_pct_grid(acc_long, 25,  bins = 125, step = 5)
+plot_pct_grid(acc_long, 5,   bins = 100, step = 1)
+```
+
+## 3.3 Cumulative fractions at candidate thresholds
+
+Percentage of peaks at or below each threshold, per DA cluster × cell type × genotype. The small change
+between ≤0.5% and ≤1% in several clusters supports <1% as the operational definition of closed.
+
+```{r pct-thresholds}
+thr <- c(0.5, 1, 2, 5, 10, 20, 40)
+threshold_summary <- acc_long[, c(
+  list(n_peaks = .N),
+  setNames(lapply(thr, function(t) 100 * mean(percent <= t)), paste0("pct_le_", thr)),
+  list(pct_gt_40 = 100 * mean(percent > 40))
+), by = .(DA_cluster, celltype, genotype)][order(DA_cluster, celltype, genotype)]
+
+threshold_summary
+fwrite(threshold_summary, file.path(out$tables, "pct_open_threshold_summary.csv"))
+```
+
+---
+
+# 4. Clonality states
+
+Each peak × cell type × genotype is assigned one of five ordered **clonality states** based on the
+% of cells in which the peak is open:
+
+| State | % cells open | Score |
+|---|---|---|
+| Closed | < 1% | 0 |
+| Rare | 1–5% | 1 |
+| Intermediate | 5–10% | 2 |
+| Clonal | 10–50% | 3 |
+| Ubiquitous | ≥ 50% | 4 |
+
+The numeric score is used in Section 5 to express "more open" / "less open" as simple comparisons.
+
+## 4.1 Assign states
+
+```{r clonality-assign}
+acc_long[, clonality := factor(
+  as.character(cut(percent, breaks = clon_breaks, labels = clon_levels, right = FALSE)),
+  levels = clon_levels)]
+acc_long[, clon_score := as.integer(clonality) - 1L]   # closed = 0 ... ubiquitous = 4
+```
+
+## 4.2 Proportion of peaks in each state
+
+```{r clonality-summary}
+clon_summary <- acc_long[, .N, by = .(DA_cluster, celltype, genotype, clonality)][
+  , pct := 100 * N / sum(N), by = .(DA_cluster, celltype, genotype)][
+  order(DA_cluster, celltype, genotype, clonality)]
+
+clon_summary
+fwrite(clon_summary, file.path(out$tables, "clonality_state_by_DA_celltype_genotype.csv"))
+```
+
+```{r clonality-plots, fig.width=8, fig.height=10}
+ggplot(clon_summary, aes(genotype, pct, fill = clonality)) +
+  geom_col(colour = "black", linewidth = 0.15) +
+  facet_grid(rows = vars(DA_cluster), cols = vars(celltype)) +
+  scale_fill_manual(values = clon_cols, labels = clon_labels, name = "Clonality state") +
+  labs(title = "Clonality states by DA cluster, cell type and genotype",
+       x = NULL, y = "% of peaks") +
+  theme_paper()
+
+ggplot(clon_summary[clonality == "closed"], aes(genotype, DA_cluster, fill = pct)) +
+  geom_tile(colour = "white") +
+  facet_wrap(~ celltype, nrow = 1) +
+  scale_fill_gradient(low = "white", high = "black", name = "% closed") +
+  scale_y_discrete(limits = rev(da_levels)) +
+  labs(title = "Fraction of DA peaks closed (<1% of cells)", x = NULL, y = NULL) +
+  theme_paper()
+```
+
+---
+
+# 5. Transition classes
+
+## 5.1 One row per peak: WT and KO patterns side by side
+
+`P` is the master per-peak table used for the rest of the workbook. Column naming:
+
+- `WT_ML`, `KO_LP`, … — clonality state (closed … ubiquitous)
+- `WTs_ML`, `KOs_LP`, … — clonality score (0–4)
+- `WT_ML_pct`, `KO_LP_pct`, … — % cells open
+- `WT_pattern`, `KO_pattern` — Basal_LP_ML states as a compact string
+
+```{r build-P}
+P <- dcast(acc_long, peak + DA_cluster ~ genotype + celltype,
+           value.var = c("clon_score", "percent"), sep = "_")
+
+for (g in geno_levels) for (ct in celltypes) {
+  setnames(P, c(paste("clon_score", g, ct, sep = "_"), paste("percent", g, ct, sep = "_")),
+              c(paste0(g, "s_", ct),                   paste0(g, "_", ct, "_pct")))
+  P[, (paste0(g, "_", ct)) := factor(clon_levels[get(paste0(g, "s_", ct)) + 1L], levels = clon_levels)]
+}
+P[, WT_pattern := paste(WT_Basal, WT_LP, WT_ML, sep = "_")]
+P[, KO_pattern := paste(KO_Basal, KO_LP, KO_ML, sep = "_")]
+
+cat("DA peaks in P:", nrow(P), "| peaks with any missing value:",
+    P[!complete.cases(P[, .(WTs_Basal, WTs_LP, WTs_ML, KOs_Basal, KOs_LP, KOs_ML)]), .N], "\n")
+```
+
+## 5.2 Classification rules
+
+Each peak is classified by how **ML** accessibility changes from WT to KO, judged against its own WT
+level and against Basal and LP. Both state changes (score deltas) and raw % changes are used, so that
+substantial changes within a broad state (e.g. clonal 45% → clonal 15%) are not missed.
+
+Derived quantities (KO − WT unless stated):
+
+- `delta_ML_class`, `delta_LP_class`, `delta_Basal_class` — change in clonality score
+- `delta_ML_pct` — change in ML % cells open
+- `gap_WT`, `gap_KO` — how far ML sits below the more-open of Basal/LP (in score units)
+- `hierarchy_gain = gap_WT − gap_KO` — > 0 means ML has moved closer to Basal/LP in the KO
+
+Rules (a peak can satisfy more than one):
+
+| Code | Paper label | Rule |
+|---|---|---|
+| `de_novo` | Acquired (de novo) | WT ML closed or rare (score ≤ `CLOSED_MAX`) **and** KO ML in a higher state |
+| `extinction` | Extinction | WT ML rare or above **and** KO ML closed **and** Basal and LP each change by ≤ 1 state |
+| `hijacking` | Co-opted | In WT, ML is less open than Basal or LP **and** KO ML is in a higher state **and** `hierarchy_gain` ≥ 1 |
+| `ML_reducing` | Reduced | KO ML in a lower state **or** ML % cells open drops by ≥ 5 points (`ML_PCT_DROP`), excluding Extinction |
+| `shared` | Stable/static | Not Extinction/Reduced **and** the ML state change matches the direction (sign) and, within one state, the magnitude of the Basal or LP change. Includes peaks unchanged in all three cell types |
+| `other` | Amplified | None of the above |
+
+**Final label.** Extinction and Reduced are mutually exclusive with each other and with the gain classes,
+so the only overlaps are among Acquired, Co-opted and Stable. These resolve as
+**Stable > Co-opted > Acquired**: an ML gain that is mirrored by an equivalent change in Basal or LP is
+called Stable (a coordinated, not ML-specific, shift); an ML gain from closed/rare that also closes the gap
+to Basal/LP is called Co-opted. The overlap table below shows how many peaks this affects.
+
+```{r transition-rules}
+P[, `:=`(
+  delta_ML_class    = KOs_ML    - WTs_ML,
+  delta_LP_class    = KOs_LP    - WTs_LP,
+  delta_Basal_class = KOs_Basal - WTs_Basal,
+  delta_ML_pct      = KO_ML_pct - WT_ML_pct,
+  gap_WT            = pmax(WTs_Basal, WTs_LP) - WTs_ML,
+  gap_KO            = pmax(KOs_Basal, KOs_LP) - KOs_ML
+)]
+P[, hierarchy_gain := gap_WT - gap_KO]
+
+P[, de_novo := WTs_ML <= CLOSED_MAX & KOs_ML > WTs_ML]
+
+P[, extinction := WTs_ML >= 1 & KOs_ML == 0 &
+                  abs(delta_Basal_class) <= 1 & abs(delta_LP_class) <= 1]
+
+P[, hijacking := (WTs_Basal > WTs_ML | WTs_LP > WTs_ML) &
+                 KOs_ML > WTs_ML &
+                 hierarchy_gain >= 1]
+
+P[, ML_reducing := (KOs_ML < WTs_ML | (!is.na(delta_ML_pct) & delta_ML_pct <= ML_PCT_DROP)) &
+                   !extinction]
+
+P[, shared := !extinction & !ML_reducing & (
+  (sign(delta_ML_class) == sign(delta_Basal_class) & abs(delta_ML_class - delta_Basal_class) <= 1) |
+  (sign(delta_ML_class) == sign(delta_LP_class)    & abs(delta_ML_class - delta_LP_class)    <= 1)
+)]
+
+## Final label, in priority order (first TRUE wins)
+P[, class_label := fcase(
+  shared      %in% TRUE, "shared",
+  ML_reducing %in% TRUE, "ML_reducing",
+  hijacking   %in% TRUE, "hijacking",
+  extinction  %in% TRUE, "extinction",
+  de_novo     %in% TRUE, "de_novo",
+  default = "other"
+)]
+P[, class_label := factor(class_label, levels = class_levels)]
+P[, class_name  := factor(class_display[as.character(class_label)], levels = class_display)]
+```
+
+```{r transition-rule-overlaps}
+## How many peaks satisfy each combination of rules, and what they were finally called
+flag_cols <- c("de_novo", "extinction", "hijacking", "ML_reducing", "shared")
+P[, .N, by = c(flag_cols, "class_label")][order(-N)]
+```
+
+## 5.3 Transition classes within DA clusters
+
+```{r transition-by-DA, fig.height=5}
+class_by_DA <- CJ(DA_cluster = factor(da_levels, levels = da_levels),
+                  class_label = factor(class_levels, levels = class_levels))
+class_by_DA <- P[, .N, by = .(DA_cluster, class_label)][class_by_DA, on = .(DA_cluster, class_label)]
+class_by_DA[is.na(N), N := 0L]
+class_by_DA[, pct := 100 * N / sum(N), by = DA_cluster]
+class_by_DA[, class_name := factor(class_display[as.character(class_label)], levels = class_display)]
+
+dcast(class_by_DA, DA_cluster ~ class_name, value.var = "N")
+
+for (yv in c("N", "pct")) {
+  print(
+    ggplot(class_by_DA, aes(DA_cluster, .data[[yv]], fill = class_name)) +
+      geom_col(colour = "black", linewidth = 0.2) +
+      scale_fill_manual(values = class_cols, name = "Transition class") +
+      labs(title = "Transition classes within DA clusters", x = "DA cluster",
+           y = if (yv == "N") "Peaks" else "% of peaks") +
+      theme_paper(13)
+  )
+}
+
+fwrite(dcast(class_by_DA, DA_cluster ~ class_name, value.var = "N"),
+       file.path(out$prism, "transition_class_by_DA_counts.csv"))
+fwrite(dcast(class_by_DA, DA_cluster ~ class_name, value.var = "pct"),
+       file.path(out$prism, "transition_class_by_DA_percent.csv"))
+```
+
+## 5.4 Representative peaks per class
+
+The strongest examples of each class, for checking the rules make sense and choosing browser tracks.
+
+```{r top-examples}
+example_cols <- c("peak", "DA_cluster", "WT_pattern", "KO_pattern",
+                  "WT_ML_pct", "KO_ML_pct", "delta_ML_pct", "delta_ML_class",
+                  "gap_WT", "gap_KO", "hierarchy_gain")
+
+## Ranking used to pick the "strongest" examples of each class
+rank_order <- list(
+  de_novo     = quote(order(-delta_ML_class, -delta_ML_pct)),
+  extinction  = quote(order(delta_ML_class, delta_ML_pct)),
+  hijacking   = quote(order(-hierarchy_gain, -delta_ML_class, -delta_ML_pct)),
+  ML_reducing = quote(order(delta_ML_class, delta_ML_pct)),
+  shared      = quote(order(abs(delta_ML_class), abs(delta_ML_pct), abs(hierarchy_gain))),
+  other       = quote(order(-abs(delta_ML_class), -abs(delta_ML_pct), -abs(hierarchy_gain)))
+)
+
+for (cl in class_levels) {
+  d <- P[class_label == cl]
+  cat("\n===", class_display[[cl]], "(", cl, ") —", nrow(d), "peaks ===\n")
+  if (nrow(d)) print(head(d[eval(rank_order[[cl]]), ..example_cols], 10))
+}
+```
+
+Peaks at an example locus (edit the coordinates to inspect any region):
+
+```{r example-locus}
+roi <- GRanges("chr1", IRanges(105790000, 105800000))
+P[overlapsAny(peaks_to_gr(peak), roi),
+  c("peak", "DA_cluster", "WT_pattern", "KO_pattern", "WT_ML_pct", "KO_ML_pct",
+    "delta_ML_pct", flag_cols, "class_label"), with = FALSE]
+```
+
+## 5.5 % cells open by transition class
+
+```{r pct-by-class, fig.width=9, fig.height=10}
+acc_long_cls <- P[, .(peak, class_name)][acc_long, on = "peak"]
+
+for (xmax in c(100, 25)) {
+  print(
+    ggplot(acc_long_cls[percent <= xmax], aes(percent, fill = celltype)) +
+      geom_histogram(bins = if (xmax == 100) 60 else 125, position = "stack",
+                     colour = "black", linewidth = 0.12) +
+      facet_grid(rows = vars(class_name), cols = vars(genotype), scales = "free_y") +
+      scale_fill_manual(values = cell_cols, name = "Cell type") +
+      scale_x_continuous(limits = c(0, xmax)) +
+      labs(title = sprintf("%% cells open by transition class (0–%g%%, Basal/LP/ML stacked)", xmax),
+           x = "% cells open", y = "Peaks") +
+      theme_paper()
+  )
+}
+```
+
+## 5.6 Differences in % cells open (Δ) by transition class
+
+Within-genotype (ML vs LP/Basal), within-cell-type (KO vs WT) and cross comparisons. Values are clipped
+to the 1st–99th percentile **for display only**.
+
+```{r delta-pct}
+delta_defs <- list(
+  "ML KO − ML WT"       = quote(KO_ML_pct - WT_ML_pct),
+  "LP KO − LP WT"       = quote(KO_LP_pct - WT_LP_pct),
+  "Basal KO − Basal WT" = quote(KO_Basal_pct - WT_Basal_pct),
+  "ML KO − LP KO"       = quote(KO_ML_pct - KO_LP_pct),
+  "ML KO − Basal KO"    = quote(KO_ML_pct - KO_Basal_pct),
+  "ML WT − LP WT"       = quote(WT_ML_pct - WT_LP_pct),
+  "ML WT − Basal WT"    = quote(WT_ML_pct - WT_Basal_pct),
+  "ML KO − LP WT"       = quote(KO_ML_pct - WT_LP_pct),
+  "ML KO − Basal WT"    = quote(KO_ML_pct - WT_Basal_pct),
+  "ML WT − LP KO"       = quote(WT_ML_pct - KO_LP_pct),
+  "ML WT − Basal KO"    = quote(WT_ML_pct - KO_Basal_pct)
+)
+
+D <- rbindlist(lapply(names(delta_defs), function(nm)
+  P[, .(peak, class_name, comparison = nm, delta = eval(delta_defs[[nm]]))]))
+D[, comparison := factor(comparison, levels = names(delta_defs))]
+
+clip <- quantile(D$delta, c(0.01, 0.99), na.rm = TRUE)
+D[, delta_clip := pmin(pmax(delta, clip[[1]]), clip[[2]])]
+cat("Display clipping: [", round(clip[[1]], 2), ",", round(clip[[2]], 2), "]\n")
+```
+
+One plot per comparison (classes side by side):
+
+```{r delta-by-comparison, fig.height=4.5}
+for (cmp in names(delta_defs)[c(1, 4, 5, 6, 7)]) {
+  print(plot_violin(D[comparison == cmp], "class_name", "delta", class_cols, cmp, "Δ % cells open") +
+          geom_hline(yintercept = 0, linetype = "dashed", linewidth = 0.35))
+}
+```
+
+One plot per class (all comparisons side by side):
+
+```{r delta-by-class, fig.height=5}
+for (cl in class_display) {
+  print(
+    ggplot(D[class_name == cl], aes(comparison, delta_clip)) +
+      geom_violin(fill = class_cols[[cl]], alpha = 0.85, linewidth = 0.25, scale = "width") +
+      geom_boxplot(width = 0.12, outlier.shape = NA, fill = "white", linewidth = 0.25) +
+      geom_hline(yintercept = 0, linetype = "dashed", linewidth = 0.35) +
+      labs(title = paste("Δ % cells open —", cl), x = NULL, y = "Δ % cells open (clipped)") +
+      theme_paper() +
+      theme(axis.text.x = element_text(angle = 35, hjust = 1))
+  )
+}
+```
+
+## 5.7 ML % cells open, WT vs KO
+
+log1p-transformed axes; dashed line = no change. Marginal densities are per group.
+
+```{r ml-scatter, fig.width=8, fig.height=7}
+P[, `:=`(ML_WT_t = log1p(WT_ML_pct), ML_KO_t = log1p(KO_ML_pct))]
+
+scatter_marg <- function(col_var, cols, legend_title) {
+  p <- ggplot(P, aes(ML_WT_t, ML_KO_t, colour = .data[[col_var]])) +
+    geom_abline(slope = 1, intercept = 0, linetype = "dashed", linewidth = 0.4) +
+    geom_point(alpha = 0.25, size = 0.7) +
+    scale_colour_manual(values = cols, name = legend_title) +
+    labs(title = paste("ML accessibility WT vs KO, by", tolower(legend_title)),
+         x = "log1p(ML % open, WT)", y = "log1p(ML % open, KO)") +
+    theme_paper()
+  ggMarginal(p, type = "density", groupColour = TRUE, groupFill = TRUE, alpha = 0.25, size = 4)
+}
+
+print(scatter_marg("class_name", class_cols, "Transition class"))
+print(scatter_marg("DA_cluster", da_cols,    "DA cluster"))
+```
+
+---
+
+# 6. ML clonality transitions (WT → KO)
+
+## 6.1 ML clonality composition per DA cluster
+
+```{r ml-clonality-composition}
+ml_clon_comp <- rbindlist(list(
+  P[, .N, by = .(DA_cluster, clonality = WT_ML)][, genotype := "WT"],
+  P[, .N, by = .(DA_cluster, clonality = KO_ML)][, genotype := "KO"]
+))
+ml_clon_comp[, prop := N / sum(N), by = .(DA_cluster, genotype)]
+setorder(ml_clon_comp, genotype, DA_cluster, clonality)
+
+dcast(ml_clon_comp, genotype + DA_cluster ~ clonality, value.var = "N", fill = 0)
+fwrite(dcast(ml_clon_comp, genotype + DA_cluster ~ clonality, value.var = "prop", fill = 0),
+       file.path(out$prism, "ML_clonality_composition_by_DA.csv"))
+```
+
+## 6.2 Sankey plots
+
+Each flow is the number of peaks moving from a WT ML state (left) to a KO ML state (right). Flows are
+coloured by KO state; strata are coloured by their own state.
+
+```{r sankey-data}
+clon_trans_DA  <- P[, .N, by = .(DA_cluster, WT_ML, KO_ML)]
+clon_trans_DA[, prop := N / sum(N), by = DA_cluster]
+clon_trans_all <- P[, .N, by = .(WT_ML, KO_ML)]
+
+fwrite(clon_trans_DA, file.path(out$tables, "ML_clonality_transitions_by_DA.csv"))
+
+plot_sankey <- function(dat) {
+  ggplot(dat, aes(axis1 = WT_ML, axis2 = KO_ML, y = N)) +
+    geom_alluvium(aes(fill = KO_ML), width = 1/12, alpha = 0.45) +
+    geom_stratum(aes(fill = after_stat(stratum)), width = 1/12, colour = "black") +
+    scale_fill_manual(values = clon_cols, name = "ML clonality") +
+    scale_x_discrete(limits = c("WT ML", "KO ML"), expand = c(0.05, 0.05)) +
+    labs(y = "Peaks") +
+    theme_paper()
+}
+```
+
+```{r sankey-all, fig.width=6, fig.height=6}
+plot_sankey(clon_trans_all) +
+  geom_text(stat = "stratum", aes(label = after_stat(stratum)), size = 3) +
+  labs(title = "WT → KO ML clonality transitions, all DA peaks")
+```
+
+```{r sankey-by-DA, fig.width=11, fig.height=7}
+plot_sankey(clon_trans_DA) +
+  facet_wrap(~ DA_cluster, ncol = 4, scales = "free_y") +
+  labs(title = "WT → KO ML clonality transitions by DA cluster")
+```
+
+---
+
+# 7. Peak size and GC content
+
+## 7.1 Compute size and GC per DA peak
+
+GC is the fraction of G + C bases in the peak sequence (mm10).
+
+```{r size-gc}
+P_gr <- peaks_to_gr(P$peak)
+stopifnot(all(as.character(seqnames(P_gr)) %in% seqnames(BSgenome.Mmusculus.UCSC.mm10)))
+P[, peak_bp := width(P_gr)]
+P[, log2_bp := log2(peak_bp)]
+P[, GC := letterFrequency(getSeq(BSgenome.Mmusculus.UCSC.mm10, P_gr), letters = "GC",
+                          as.prob = TRUE)[, 1]]
+summary(P$GC)
+```
+
+## 7.2 Peak size
+
+```{r size-plots, fig.height=5}
+plot_violin(P, "class_name", "log2_bp", class_cols,
+            "Peak size by transition class", expression(log[2]~"peak size (bp)"))
+
+plot_violin(P, "WT_ML", "log2_bp", clon_cols,
+            "Peak size by WT ML clonality state", expression(log[2]~"peak size (bp)"), angle = 0)
+
+size_by_WTML <- P[, .(n_peaks = .N, median_bp = median(peak_bp), mean_bp = mean(peak_bp),
+                      median_log2_bp = median(log2_bp), mean_log2_bp = mean(log2_bp)),
+                  by = WT_ML][order(WT_ML)]
+size_by_WTML
+
+for (g in geno_levels) {
+  print(
+    ggplot(P, aes(.data[[paste0(g, "_ML_pct")]], log2_bp)) +
+      geom_point(alpha = 0.35, size = 0.7, colour = "#444444") +
+      geom_smooth(method = "loess", se = TRUE, colour = "black", linewidth = 0.8) +
+      labs(title = paste(g, "ML accessibility vs peak size"),
+           x = paste(g, "ML % cells open"), y = expression(log[2]~"peak size (bp)")) +
+      theme_paper(13)
+  )
+}
+```
+
+## 7.3 GC content
+
+```{r gc-plots, fig.height=5}
+plot_violin(P, "class_name", "GC", class_cols, "GC content by transition class", "GC fraction")
+plot_violin(P, "WT_ML", "GC", clon_cols, "GC content by WT ML clonality state", "GC fraction", angle = 0)
+plot_violin(P, "DA_cluster", "GC", da_cols, "GC content by DA cluster", "GC fraction", "DA cluster", angle = 0)
+
+gc_by_WTML <- P[, .(n_peaks = .N, mean_GC = mean(GC), median_GC = median(GC)), by = WT_ML][order(WT_ML)]
+gc_by_WTML
+```
+
+## 7.4 Associations between size, GC and clonality
+
+Spearman correlations across DA peaks. Clonality state is ordinal, so its score (0–4) is used directly.
+Note that with thousands of peaks even weak correlations will be "significant"; ρ is the quantity to
+interpret.
+
+```{r size-gc-cor}
+cor.test(P$log2_bp, P$GC,     method = "spearman", exact = FALSE)
+cor.test(P$log2_bp, P$WTs_ML, method = "spearman", exact = FALSE)
+```
+
+---
+
+# 8. Repeat overlap
+
+## 8.1 Approach
+
+Overlap between DA peaks and RepeatMasker elements is quantified in **base pairs** (not peak counts), so a
+200 bp peak that is entirely a SINE counts more than a 1 kb peak with a 20 bp SINE fragment.
+
+1. RepeatMasker intervals are merged within each repeat family (and, separately, across all families as
+   "Any repeat"), ignoring strand, so overlapping annotations are not double-counted.
+2. For each group of peaks (DA cluster, transition class, or DA cluster × transition class):
+   `frac_peak_bp` = repeat-overlapping bp / total peak bp.
+3. Two backgrounds are reported:
+   - **Genome**: the family's share of the mm10 genome (standard chromosomes chr1–19, X, Y).
+     `enrich_vs_genome = frac_peak_bp / genome_frac`.
+   - **All ATAC peaks**: the family's share of bp across the full ATAC peak universe.
+     `enrich_vs_allpeaks = frac_peak_bp / allpeaks_frac`. This controls for the general depletion/enrichment of
+     repeats in open chromatin and is the more conservative comparison.
+
+Families may overlap one another slightly, so family fractions can sum to marginally more than the
+"Any repeat" fraction.
+
+## 8.2 Load and merge RepeatMasker annotations
+
+```{r repeats-load}
+rep_dt <- fread(params$repeats_bed, header = FALSE, select = 1:6,
+                col.names = c("chr", "start", "end", "strand", "family", "subfamily"))
+rep_dt <- rep_dt[chr %in% std_chroms]
+
+rep_gr <- GRanges(rep_dt$chr, IRanges(rep_dt$start + 1L, rep_dt$end))   # BED -> 1-based
+rep_by_fam <- reduce(split(rep_gr, rep_dt$family), ignore.strand = TRUE)
+rep_any    <- reduce(rep_gr, ignore.strand = TRUE)
+
+genome_bp <- sum(as.numeric(seqlengths(BSgenome.Mmusculus.UCSC.mm10)[std_chroms]))
+repeat_bg <- data.table(family = c(names(rep_by_fam), "Any_repeat"),
+                        genome_rep_bp = c(vapply(rep_by_fam, function(x) sum(as.numeric(width(x))), numeric(1)),
+                                          sum(as.numeric(width(rep_any)))))
+repeat_bg[, genome_frac := genome_rep_bp / genome_bp]
+repeat_bg[order(-genome_frac)]
+```
+
+## 8.3 Base-pair overlap for every ATAC peak
+
+```{r repeats-overlap}
+all_peaks <- peak_DA[, .(peak, DA_cluster)]
+all_peaks[, chr := parse_peaks(peak)$chr]
+all_peaks <- all_peaks[chr %in% std_chroms]
+all_peaks[, peak_idx := .I]
+all_gr <- peaks_to_gr(all_peaks$peak)
+all_peaks[, peak_bp := width(all_gr)]
+all_peaks <- P[, .(peak, class_label, class_name)][all_peaks, on = "peak"]
+
+## bp overlap of each peak with a set of disjoint (reduced) ranges
+bp_overlap <- function(peaks, ranges) {
+  h <- findOverlaps(peaks, ranges)
+  data.table(peak_idx = queryHits(h),
+             bp = width(pintersect(peaks[queryHits(h)], ranges[subjectHits(h)])))[
+    , .(bp = sum(bp)), by = peak_idx]
+}
+
+rep_bp <- rbindlist(c(
+  lapply(names(rep_by_fam), function(f) bp_overlap(all_gr, rep_by_fam[[f]])[, family := f]),
+  list(bp_overlap(all_gr, rep_any)[, family := "Any_repeat"])
+))
+
+## Background 2: repeat fraction across all ATAC peaks
+allpeaks_bg <- rep_bp[, .(allpeaks_rep_bp = sum(bp)), by = family]
+allpeaks_bg[, allpeaks_frac := allpeaks_rep_bp / sum(all_peaks$peak_bp)]
+```
+
+## 8.4 Repeat fractions and enrichment per group
+
+```{r repeats-summarise}
+repeat_table <- function(by) {
+  grp    <- all_peaks[!is.na(DA_cluster), c("peak_idx", "peak_bp", by), with = FALSE]
+  totals <- grp[, .(n_peaks = .N, total_peak_bp = sum(as.numeric(peak_bp))), by = by]
+  grid   <- totals[, .(family = repeat_bg$family), by = by]          # every group × every family
+  ov     <- merge(rep_bp, grp, by = "peak_idx")[, .(bp_overlap = sum(bp)), by = c(by, "family")]
+  res <- merge(grid, ov, by = c(by, "family"), all.x = TRUE)
+  res[is.na(bp_overlap), bp_overlap := 0]
+  res <- merge(res, totals, by = by)
+  res <- merge(res, repeat_bg[, .(family, genome_frac)], by = "family")
+  res <- merge(res, allpeaks_bg[, .(family, allpeaks_frac)], by = "family", all.x = TRUE)
+  res[, frac_peak_bp       := bp_overlap / total_peak_bp]
+  res[, enrich_vs_genome   := frac_peak_bp / genome_frac]
+  res[, enrich_vs_allpeaks := frac_peak_bp / allpeaks_frac]
+  setcolorder(res, c(by, "family", "n_peaks", "total_peak_bp", "bp_overlap", "frac_peak_bp",
+                     "genome_frac", "enrich_vs_genome", "allpeaks_frac", "enrich_vs_allpeaks"))
+  setorderv(res, c(by, "enrich_vs_allpeaks"), c(rep(1, length(by)), -1))
+  res[]
+}
+
+rep_by_DA          <- repeat_table("DA_cluster")
+rep_by_class       <- repeat_table("class_name")
+rep_by_DA_class    <- repeat_table(c("DA_cluster", "class_name"))
+
+fwrite(rep_by_DA,       file.path(out$tables, "repeat_overlap_by_DA.csv"))
+fwrite(rep_by_class,    file.path(out$tables, "repeat_overlap_by_transition.csv"))
+fwrite(rep_by_DA_class, file.path(out$tables, "repeat_overlap_by_DA_x_transition.csv"))
+```
+
+Top enriched families per transition class (≥ 2-fold over all ATAC peaks):
+
+```{r repeats-top}
+rep_by_class[family != "Any_repeat" & enrich_vs_allpeaks >= 2, head(.SD, 5), by = class_name][
+  , .(class_name, family, frac_peak_bp, enrich_vs_genome, enrich_vs_allpeaks)]
+```
+
+Example query — SINE content of Acquired (de novo) peaks in DA-2:
+
+```{r repeats-example}
+rep_by_DA_class[DA_cluster == da_levels[2] & class_name == "Acquired (de novo)" & grepl("^SINE", family)]
+```
+
+## 8.5 Prism tables
+
+Fraction of peak bp in each repeat family, plus "No overlap" (= 1 − Any repeat), one row per group.
+Change `value_col` to `"enrich_vs_allpeaks"` or `"enrich_vs_genome"` for fold-enrichment tables.
+
+```{r repeats-prism}
+family_order <- c("DNA", "DNA?", "LINE", "LINE?", "Low_Complexity", "LTR", "LTR?", "Other",
+                  "RC", "RC?", "RNA", "rRNA", "Satellite", "scRNA", "Simple_repeat",
+                  "SINE", "SINE?", "snRNA", "srpRNA", "tRNA", "Unknown")
+family_order <- c(family_order, setdiff(names(rep_by_fam), family_order))   # catch any not listed
+family_order <- intersect(family_order, names(rep_by_fam))
+
+prism_repeat_table <- function(res, by, value_col = "frac_peak_bp") {
+  wide <- dcast(res[family %in% family_order], as.formula(paste(by, "~ family")),
+                value.var = value_col, fill = 0)
+  no_ov <- res[family == "Any_repeat", c(by, "frac_peak_bp"), with = FALSE]
+  no_ov[, `No overlap` := 1 - frac_peak_bp][, frac_peak_bp := NULL]
+  wide <- merge(wide, no_ov, by = by)
+  wide[, c(by, family_order, "No overlap"), with = FALSE]
+}
+
+rep_prism_class <- prism_repeat_table(rep_by_class, "class_name")
+rep_prism_DA    <- prism_repeat_table(rep_by_DA,    "DA_cluster")
+rep_prism_class
+
+fwrite(rep_prism_class, file.path(out$prism, "repeat_fraction_by_transition.csv"))
+fwrite(rep_prism_DA,    file.path(out$prism, "repeat_fraction_by_DA.csv"))
+```
+
+---
+
+# 9. Peak–gene links
+
+Number of Signac `LinkPeaks` peak–gene links per DA peak, computed separately from the WT and KO
+links. Peaks with no links are counted as 0.
+
+```{r links}
+links <- list(WT = fread(params$links_wt), KO = fread(params$links_ko))
+stopifnot(all(sapply(links, function(d) "peak" %in% names(d))))
+
+P_links <- P[, .(peak, DA_cluster, class_name)]
+for (g in geno_levels) {
+  n <- links[[g]][, .N, by = peak]
+  setnames(n, "N", paste0("n_links_", g))
+  P_links <- merge(P_links, n, by = "peak", all.x = TRUE)
+}
+P_links[is.na(n_links_WT), n_links_WT := 0L]
+P_links[is.na(n_links_KO), n_links_KO := 0L]
+
+cat("DA peaks with ≥1 link — WT:", P_links[n_links_WT > 0, .N],
+    "| KO:", P_links[n_links_KO > 0, .N], "of", nrow(P_links), "\n")
+
+link_summary <- function(by) {
+  res <- P_links[, .(
+    n_peaks         = .N,
+    mean_links_WT   = mean(n_links_WT),   median_links_WT = as.numeric(median(n_links_WT)),
+    prop_linked_WT  = mean(n_links_WT > 0), p90_links_WT  = quantile(n_links_WT, 0.9),
+    max_links_WT    = max(n_links_WT),
+    mean_links_KO   = mean(n_links_KO),   median_links_KO = as.numeric(median(n_links_KO)),
+    prop_linked_KO  = mean(n_links_KO > 0), p90_links_KO  = quantile(n_links_KO, 0.9),
+    max_links_KO    = max(n_links_KO)
+  ), by = by][]
+  setorderv(res, by)
+  res
+}
+
+links_by_DA    <- link_summary("DA_cluster")
+links_by_class <- link_summary("class_name")
+links_by_DA
+links_by_class
+
+fwrite(links_by_DA,    file.path(out$tables, "links_by_DA.csv"))
+fwrite(links_by_class, file.path(out$tables, "links_by_transition.csv"))
+```
+
+---
+
+# 10. Exports
+
+## 10.1 Annotated tables and per-class peak lists
+
+```{r export-tables}
+## Full ATAC tables with DA cluster appended
+for (g in geno_levels) {
+  fwrite(acc[[g]], file.path(out$tables, sub("\\.csv$", "_withClusters.csv", acc_files[[g]])))
+}
+
+## Master per-peak table (everything above), as CSV and RDS for downstream workbooks
+P_export <- P[, !c("ML_WT_t", "ML_KO_t")]
+fwrite(P_export, file.path(out$tables, "DA_peaks_transition_classes.csv"))
+saveRDS(P_export, file.path(out$tables, "DA_peaks_transition_classes.rds"))
+
+## One peak list per transition class
+list_cols <- c("peak", "DA_cluster", "class_name", "WT_pattern", "KO_pattern",
+               "WT_ML_pct", "KO_ML_pct", "delta_ML_pct", "delta_ML_class")
+for (cl in class_levels) {
+  fwrite(P[class_label == cl, ..list_cols],
+         file.path(out$peak_lists, paste0("peaks_", cl, ".tsv")), sep = "\t")
+}
+```
+
+## 10.2 BED files
+
+BED coordinates are 0-based half-open (start − 1 from the 1-based peak IDs).
+
+```{r export-beds}
+for (da in da_levels) write_peak_bed(P[DA_cluster == da, peak], file.path(out$bed_DA,    paste0("peaks_", da, ".bed")))
+for (cl in class_levels) write_peak_bed(P[class_label == cl, peak], file.path(out$bed_class, paste0("peaks_", cl, ".bed")))
+for (cl in clon_levels) {
+  write_peak_bed(P[WT_ML == cl, peak], file.path(out$bed_WT_ML, paste0("WT_ML_", cl, ".bed")))
+  write_peak_bed(P[KO_ML == cl, peak], file.path(out$bed_KO_ML, paste0("KO_ML_", cl, ".bed")))
+}
+list.files(file.path(params$out_dir, "bed"), recursive = TRUE)
+```
+
+---
+
+# Session info
+
+```{r session-info}
+sessionInfo()
+```
