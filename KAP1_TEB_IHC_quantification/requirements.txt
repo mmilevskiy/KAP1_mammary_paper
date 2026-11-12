@@ -1,0 +1,5 @@
+# Tested with Python 3.12
+numpy>=1.26        # tested 2.5.4
+scikit-image>=0.22 # tested 0.26.0
+pillow>=10         # tested 13.0.0
+roifile>=2024.1.10 # tested 2026.11.6

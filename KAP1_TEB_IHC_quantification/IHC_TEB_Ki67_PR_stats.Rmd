@@ -1,0 +1,280 @@
+---
+title: "TEB Ki67 and PR IHC: per-mouse statistics"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+params:
+  counts_file: "data/IHC_TEB_counts.csv"   # one row per TEB, from teb_nuclear_counts.py
+  groups_file: "data/mouse_groups.csv"     # mouse, genotype
+  ref_level:   "WT"                   # reference genotype
+  test_level:  "KO"                   # odds ratios are test vs ref
+  primary_cutoff: "pos_corr025"       # background-corrected DAB > 0.025
+  out_dir:     "results"
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = TRUE)
+```
+
+# What this workbook does
+
+Each TEB contributes counts of DAB-positive and total nuclei (`teb_nuclear_counts.py`).
+The question is whether the **proportion of positive nuclei** differs by genotype, with the
+**mouse as the unit of analysis**.
+
+- **Primary:** counts summed per mouse, beta-binomial GLM `cbind(pos, neg) ~ genotype`
+  (same approach as the FACS workbook). The dispersion term absorbs mouse-to-mouse variation,
+  so 400 nuclei from one mouse count as one mouse, not 400 replicates. Reported as an odds ratio.
+- **Sensitivity:** (a) binomial GLMM on per-TEB counts with mouse and observation-level random
+  effects (as in the IF counts workbook); (b) quasibinomial GLM on per-mouse counts;
+  (c) the primary model at every DAB cutoff.
+- **Density:** positive nuclei per mm^2^ epithelium, negative binomial GLM with `offset(log(area))`,
+  reported as a rate ratio.
+
+All paths are relative to this `.Rmd` (inputs in `data/`, outputs to `results/`).
+
+```{r packages}
+needed <- c("glmmTMB", "emmeans", "dplyr", "tidyr", "readr", "ggplot2", "knitr")
+missing <- needed[!vapply(needed, requireNamespace, logical(1), quietly = TRUE)]
+if (length(missing)) stop("Install first: ", paste(missing, collapse = ", "))
+suppressPackageStartupMessages({
+  library(dplyr); library(tidyr); library(readr); library(ggplot2)
+  library(glmmTMB); library(emmeans)
+})
+dir.create(params$out_dir, showWarnings = FALSE)
+
+geno_cols <- setNames(c("#303577", "#BA094D"), c(params$ref_level, params$test_level))
+cutoff_cols <- c("pos_corr015", "pos_corr025", "pos_raw020", "pos_raw030", "pos_raw045", "pos_raw060")
+```
+
+# Input data
+
+Raw file as written by the counting script:
+
+```{r raw-file}
+cat(head(readLines(params$counts_file), 5), sep = "\n")
+```
+
+```{r read-counts}
+counts <- read_csv(params$counts_file, col_types = cols(mouse = col_character(), .default = col_guess()))
+stopifnot(all(c("marker", "mouse", "TEB", "nuclei_total", "epi_area_mm2", params$primary_cutoff) %in% names(counts)))
+knitr::kable(counts)
+```
+
+Genotype key:
+
+```{r read-groups}
+groups <- read_csv(params$groups_file, col_types = cols(.default = col_character()))
+knitr::kable(groups)
+
+no_geno <- setdiff(unique(counts$mouse), groups$mouse[!is.na(groups$genotype) & groups$genotype != ""])
+if (length(no_geno)) stop("No genotype in ", params$groups_file, " for mouse: ", paste(no_geno, collapse = ", "))
+bad_lvl <- setdiff(unique(groups$genotype), c(params$ref_level, params$test_level))
+if (length(bad_lvl)) stop("Unexpected genotype label(s): ", paste(bad_lvl, collapse = ", "),
+                          ". Expected '", params$ref_level, "' and '", params$test_level, "'.")
+```
+
+# Exclusions
+
+Decided from the QC overlays **before** genotypes were revealed. Every row must match a TEB in
+the data, otherwise the workbook stops (so an exclusion can't silently do nothing).
+
+```{r exclusions}
+exclusions <- tribble(
+  ~marker, ~mouse, ~TEB,               ~reason,
+  "Ki67",  "1297", "ALL",              "Diffuse cytoplasmic DAB on Ki67 and PR sections (tissue quality)",
+  "PR",    "1297", "ALL",              "Diffuse cytoplasmic DAB on Ki67 and PR sections (tissue quality)",
+  "PR",    "84",   "84_PR_TEB1_edge",  "TEB cut off by field edge; sectioned through outer cells"
+)
+knitr::kable(exclusions)
+
+hits <- vapply(seq_len(nrow(exclusions)), function(i) {
+  e <- exclusions[i, ]
+  sum(counts$marker == e$marker & counts$mouse == e$mouse & (e$TEB == "ALL" | counts$TEB == e$TEB))
+}, integer(1))
+if (any(hits == 0)) stop("Exclusion row(s) match nothing: ", paste(which(hits == 0), collapse = ", "))
+
+drop_row <- rep(FALSE, nrow(counts))
+for (i in seq_len(nrow(exclusions))) {
+  e <- exclusions[i, ]
+  drop_row <- drop_row | (counts$marker == e$marker & counts$mouse == e$mouse & (e$TEB == "ALL" | counts$TEB == e$TEB))
+}
+
+teb <- counts[!drop_row, ] %>%
+  left_join(groups, by = "mouse") %>%
+  mutate(genotype = factor(genotype, levels = c(params$ref_level, params$test_level)),
+         obs = factor(paste(marker, TEB)))
+cat("TEBs kept:", nrow(teb), "of", nrow(counts), "\n")
+```
+
+# Per-mouse table
+
+```{r per-mouse}
+per_mouse <- function(d, pos_col) {
+  d %>%
+    group_by(marker, mouse, genotype) %>%
+    summarise(n_TEB = n(),
+              nuclei = sum(nuclei_total),
+              pos = sum(.data[[pos_col]]),
+              area_mm2 = sum(epi_area_mm2), .groups = "drop") %>%
+    mutate(neg = nuclei - pos,
+           pct_pos = 100 * pos / nuclei,
+           pos_per_mm2 = pos / area_mm2)
+}
+
+mouse_tab <- per_mouse(teb, params$primary_cutoff)
+knitr::kable(mouse_tab %>% arrange(marker, genotype, mouse), digits = 1)
+write_csv(mouse_tab, file.path(params$out_dir, "per_mouse_counts.csv"))
+```
+
+# Models
+
+```{r model-functions}
+# Contrast test vs ref on the response scale, with a guard against a silent sign flip
+contrast_test_vs_ref <- function(mod) {
+  emm <- emmeans(mod, ~ genotype)
+  ct  <- contrast(emm, method = "revpairwise")         # later level vs reference
+  out <- as.data.frame(summary(ct, infer = c(TRUE, TRUE), type = "response"))
+  expect <- paste0(params$test_level, "\\s*[-/]\\s*", params$ref_level)
+  if (!grepl(expect, out$contrast[1])) stop("Unexpected contrast direction: ", out$contrast[1])
+  est <- intersect(c("odds.ratio", "ratio", "estimate"), names(out))[1]
+  lo  <- intersect(c("asymp.LCL", "lower.CL"), names(out))[1]
+  hi  <- intersect(c("asymp.UCL", "upper.CL"), names(out))[1]
+  tibble(estimate = out[[est]], CI_low = out[[lo]], CI_high = out[[hi]], p = out[["p.value"]])
+}
+
+converged <- function(mod) {
+  !inherits(mod, "try-error") && isTRUE(mod$fit$convergence == 0) && isTRUE(mod$sdr$pdHess)
+}
+
+# (1) Primary: per-mouse beta-binomial
+fit_betabinomial <- function(dm) {
+  mod <- try(glmmTMB(cbind(pos, neg) ~ genotype, family = betabinomial(link = "logit"), data = dm), silent = TRUE)
+  fam <- "betabinomial"
+  if (!converged(mod)) {
+    warning("Beta-binomial did not converge; falling back to binomial (overdispersion NOT modelled).")
+    mod <- glmmTMB(cbind(pos, neg) ~ genotype, family = binomial, data = dm)
+    fam <- "binomial (OVERDISPERSION NOT MODELLED - do not report)"
+  }
+  bind_cols(contrast_test_vs_ref(mod), family = fam)
+}
+
+# (2a) Per-TEB binomial GLMM, mouse + observation-level random effects
+fit_teb_glmm <- function(dt, pos_col) {
+  dt <- dt %>% mutate(pos = .data[[pos_col]], neg = nuclei_total - pos)
+  mod <- try(glmmTMB(cbind(pos, neg) ~ genotype + (1 | mouse) + (1 | obs), family = binomial, data = dt), silent = TRUE)
+  if (inherits(mod, "try-error")) return(tibble(estimate = NA, CI_low = NA, CI_high = NA, p = NA, family = "GLMM failed"))
+  bind_cols(contrast_test_vs_ref(mod),
+            family = if (converged(mod)) "binomial GLMM (1|mouse)+(1|obs)" else "binomial GLMM - NOT CONVERGED")
+}
+
+# (2b) Per-mouse quasibinomial GLM
+fit_quasi <- function(dm) {
+  mod <- glm(cbind(pos, neg) ~ genotype, family = quasibinomial, data = dm)
+  term <- paste0("genotype", params$test_level)
+  co <- summary(mod)$coefficients
+  ci <- confint.default(mod)                      # Wald, scaled by estimated dispersion
+  tibble(estimate = exp(co[term, "Estimate"]), CI_low = exp(ci[term, 1]), CI_high = exp(ci[term, 2]),
+         p = co[term, "Pr(>|t|)"], family = sprintf("quasibinomial (dispersion %.1f)", summary(mod)$dispersion))
+}
+
+# (3) Density: negative binomial with area offset
+fit_density <- function(dm) {
+  mod <- try(glmmTMB(pos ~ genotype + offset(log(area_mm2)), family = nbinom2, data = dm), silent = TRUE)
+  if (!converged(mod)) return(tibble(estimate = NA, CI_low = NA, CI_high = NA, p = NA, family = "nbinom2 - NOT CONVERGED"))
+  bind_cols(contrast_test_vs_ref(mod), family = "negative binomial, offset log(area)")
+}
+```
+
+```{r fit-models}
+markers <- sort(unique(teb$marker))
+run_marker <- function(mk) {
+  dm <- filter(mouse_tab, marker == mk)
+  dt <- filter(teb, marker == mk)
+  bind_rows(
+    bind_cols(marker = mk, analysis = "Primary: % positive, per mouse", effect = "odds ratio", fit_betabinomial(dm)),
+    bind_cols(marker = mk, analysis = "Sensitivity: % positive, per TEB", effect = "odds ratio", fit_teb_glmm(dt, params$primary_cutoff)),
+    bind_cols(marker = mk, analysis = "Sensitivity: % positive, quasibinomial", effect = "odds ratio", fit_quasi(dm)),
+    bind_cols(marker = mk, analysis = "Density: positive per mm2", effect = "rate ratio", fit_density(dm))
+  )
+}
+results <- bind_rows(lapply(markers, run_marker))
+
+# Holm across markers for the primary test only
+prim <- results$analysis == "Primary: % positive, per mouse"
+results$p_holm <- NA_real_
+results$p_holm[prim] <- p.adjust(results$p[prim], method = "holm")
+
+n_tab <- mouse_tab %>% count(marker, genotype) %>%
+  pivot_wider(names_from = genotype, values_from = n, names_prefix = "n_")
+results <- left_join(results, n_tab, by = "marker")
+
+knitr::kable(results, digits = 3)
+write_csv(results, file.path(params$out_dir, "stats_results.csv"))
+```
+
+An odds ratio > 1 means a higher proportion of positive nuclei in `r params$test_level` than
+`r params$ref_level`. Any row whose `family` says "NOT MODELLED" or "NOT CONVERGED" should not be reported.
+
+# Cutoff robustness
+
+The primary model refitted at every DAB cutoff. The conclusion should not depend on which cutoff is chosen.
+
+```{r cutoffs}
+cut_res <- bind_rows(lapply(markers, function(mk) {
+  bind_rows(lapply(cutoff_cols, function(cc) {
+    dm <- per_mouse(filter(teb, marker == mk), cc)
+    bind_cols(marker = mk, cutoff = cc,
+              mean_pct_ref  = mean(dm$pct_pos[dm$genotype == params$ref_level]),
+              mean_pct_test = mean(dm$pct_pos[dm$genotype == params$test_level]),
+              fit_betabinomial(dm))
+  }))
+}))
+knitr::kable(cut_res, digits = 3)
+write_csv(cut_res, file.path(params$out_dir, "stats_cutoff_sensitivity.csv"))
+```
+
+# Plots (drafts; final figures in Prism)
+
+```{r plots, fig.width = 7, fig.height = 4}
+bar_plot <- function(d, y, ylab) {
+  s <- d %>% group_by(marker, genotype) %>%
+    summarise(m = mean(.data[[y]]), se = sd(.data[[y]]) / sqrt(n()), .groups = "drop")
+  ggplot() +
+    geom_col(data = s, aes(genotype, m, fill = genotype, colour = genotype), alpha = 0.5, width = 0.6, linewidth = 0.8) +
+    geom_errorbar(data = s, aes(genotype, ymin = m - se, ymax = m + se), width = 0.2, colour = "black") +
+    geom_point(data = d, aes(genotype, .data[[y]], fill = genotype), shape = 21, colour = "black", size = 2.5,
+               position = position_jitter(width = 0.08, height = 0, seed = 1)) +
+    scale_fill_manual(values = geno_cols) + scale_colour_manual(values = geno_cols) +
+    facet_wrap(~ marker, scales = "free_y") +
+    labs(x = NULL, y = ylab) + theme_classic() + theme(legend.position = "none")
+}
+bar_plot(mouse_tab, "pct_pos", "% positive nuclei per TEB (per mouse)")
+bar_plot(mouse_tab, "pos_per_mm2", "Positive nuclei per mm² epithelium")
+```
+
+# Prism source tables
+
+One file per marker and metric: one column per genotype, one row per mouse.
+
+```{r prism}
+for (mk in markers) for (metric in c("pct_pos", "pos_per_mm2")) {
+  d <- filter(mouse_tab, marker == mk)
+  lv <- levels(d$genotype)
+  n <- max(table(d$genotype))
+  pad <- function(v) c(v, rep(NA, n - length(v)))
+  vals <- setNames(lapply(lv, function(g) pad(d[[metric]][d$genotype == g])), lv)
+  ids  <- setNames(lapply(lv, function(g) pad(d$mouse[d$genotype == g])), paste0(lv, "_mouse"))
+  write_csv(as.data.frame(c(vals, ids)), file.path(params$out_dir, sprintf("prism_%s_%s.csv", mk, metric)), na = "")
+}
+list.files(params$out_dir)
+```
+
+Paste the genotype columns into a Prism column table; the `_mouse` columns are there to check which value is which.
+
+# Session info
+
+```{r session}
+sessionInfo()
+```

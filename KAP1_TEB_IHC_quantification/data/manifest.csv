@@ -1,0 +1,17 @@
+marker,mouse,image,rois
+Ki67,83,images/83_20x_vsi_-_20x_BF_01__1__x_120813__y_34827__w_1466__h_1524_-1.tif,rois/Ki67/83_Ki67_RoiSet.zip
+Ki67,84,images/84_20x_vsi_-_20x_BF_01__1__x_99589__y_49188__w_2231__h_1363_-1.tif,rois/Ki67/84_Ki67_RoiSet.zip
+Ki67,85,images/85_20x_vsi_-_20x_BF_01__1__x_96743__y_44316__w_2286__h_1370_-1_WB.tif,rois/Ki67/85_Ki67_RoiSet.zip
+Ki67,1291,images/1291_20x_vsi_-_20x_BF_01__1__x_89112__y_22299__w_2115__h_1540_-1.tif,rois/Ki67/1291_Ki67_RoiSet.zip
+Ki67,1292,images/1292_20x_vsi_-_20x_BF_01__1__x_90839__y_24708__w_1562__h_1479_-1.tif,rois/Ki67/1292_Ki67_RoiSet.zip
+Ki67,1296,images/1296_20x_vsi_-_20x_BF_01__1__x_88711__y_27394__w_1283__h_1371_-1.tif,rois/Ki67/1296_Ki67_RoiSet.zip
+Ki67,1297,images/1297_20x_vsi_-_20x_BF_01__1__x_79264__y_59768__w_1624__h_1352_-1.tif,rois/Ki67/1297_Ki67_RoiSet.zip
+Ki67,1298,images/1298_20x_vsi_-_20x_BF_01__1__x_71622__y_24460__w_1482__h_1538_-1_WB.tif,rois/Ki67/1298_Ki67_RoiSet.zip
+PR,83,images/83_20x_vsi_-_20x_BF_01__1__x_28766__y_35551__w_1620__h_1532_-1.tif,rois/PR/83_PR_RoiSet.zip
+PR,84,images/84_20x_vsi_-_20x_BF_01__1__x_16250__y_48213__w_1901__h_1409_-1.tif,rois/PR/84_PR_RoiSet.zip
+PR,85,images/85_20x_vsi_-_20x_BF_01__1__x_12698__y_41281__w_2347__h_1461_-1.tif,rois/PR/85_PR_RoiSet.zip
+PR,1291,images/1291_20x_vsi_-_20x_BF_01__1__x_30209__y_14445__w_2061__h_1450_-1.tif,rois/PR/1291_PR_RoiSet.zip
+PR,1292,images/1292_20x_vsi_-_20x_BF_01__1__x_31300__y_19888__w_1563__h_1449_-1.tif,rois/PR/1292_PR_RoiSet.zip
+PR,1296,images/1296_20x_vsi_-_20x_BF_01__1__x_26958__y_25509__w_1267__h_1420_-1.tif,rois/PR/1296_PR_RoiSet.zip
+PR,1297,images/1297_20x_vsi_-_20x_BF_01__1__x_19204__y_55909__w_1434__h_1286_-1.tif,rois/PR/1297_PR_RoiSet.zip
+PR,1298,images/1298_20x_vsi_-_20x_BF_01__1__x_12804__y_26461__w_1470__h_1455_-1.tif,rois/PR/1298_PR_RoiSet.zip

@@ -11,3 +11,4 @@ Michael J.G. Milevskiy, Felicity C Jackling, Hao-Chun Chang, Felicia Ong, Malind
 Setup and analysis instructions are provided in each subfolder:
 
 1. [`KAP1_DA_class_transitions/`](KAP1_DA_class_transitions/): single-cell accessibility states and WT → KO transition classes of ML DA peaks
+2. [`KAP1_TEB_IHC_quantification/`](KAP1_TEB_IHC_quantification/): Ki67 and PR positive-nucleus counts in pubertal TEBs from brightfield IHC, with per-mouse statistics
